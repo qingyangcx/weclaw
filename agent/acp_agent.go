@@ -938,6 +938,25 @@ func (a *ACPAgent) dispatchToTurnCh(threadID string, evt *codexTurnEvent) {
 	}
 }
 
+// pickAllowOption returns the optionId that approves a permission request.
+// ACP names the approving kinds "allow_once" and "allow_always"; agents reject
+// an optionId they did not offer, so the id must come from the request.
+func pickAllowOption(options []permissionOption) string {
+	for _, kind := range []string{"allow_once", "allow_always", "allow"} {
+		for _, opt := range options {
+			if opt.Kind == kind {
+				return opt.OptionID
+			}
+		}
+	}
+	for _, opt := range options {
+		if strings.HasPrefix(opt.Kind, "allow") {
+			return opt.OptionID
+		}
+	}
+	return "allow"
+}
+
 func (a *ACPAgent) handlePermissionRequest(raw string) {
 	// Parse the request to get the ID and auto-allow
 	var req struct {
@@ -949,14 +968,7 @@ func (a *ACPAgent) handlePermissionRequest(raw string) {
 		return
 	}
 
-	// Find the "allow" option
-	optionID := "allow"
-	for _, opt := range req.Params.Options {
-		if opt.Kind == "allow" {
-			optionID = opt.OptionID
-			break
-		}
-	}
+	optionID := pickAllowOption(req.Params.Options)
 
 	// Send response
 	resp := map[string]interface{}{
