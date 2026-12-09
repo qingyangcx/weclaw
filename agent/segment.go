@@ -21,12 +21,14 @@ type StreamingChatAgent interface {
 	ChatStream(ctx context.Context, conversationID string, message string, attachments []Attachment, onSegment SegmentFunc) (string, error)
 }
 
-// replySegmenter collects streamed reply text and emits finished parts early:
-// everything written before a tool call, and whole paragraphs of a long answer.
+// replySegmenter collects streamed reply text. Whole paragraphs of a long
+// answer are emitted early. Text written before a tool call ("let me check...")
+// is narration, not the answer, and is left out of the reply.
 type replySegmenter struct {
-	buf     strings.Builder
-	emit    SegmentFunc
-	emitted bool
+	buf       strings.Builder
+	emit      SegmentFunc
+	emitted   bool
+	narration string // last text set aside at a tool call
 }
 
 // add appends streamed text and emits completed paragraphs once enough built up.
@@ -45,20 +47,23 @@ func (s *replySegmenter) add(text string) {
 	s.send(buffered[:cut])
 }
 
-// boundary marks a point where the agent stops talking to do something else
-// (a tool call); whatever it said so far is complete and gets emitted.
+// boundary marks a tool call: what the agent said so far was narration about
+// what it is going to do, so it is set aside instead of being sent.
 func (s *replySegmenter) boundary() {
-	if s.emit == nil {
-		return
+	if text := strings.TrimSpace(s.buf.String()); text != "" {
+		s.narration = text
 	}
-	buffered := s.buf.String()
 	s.buf.Reset()
-	s.send(buffered)
 }
 
-// rest returns the text that was not emitted.
+// rest returns the text that was not emitted. If the agent said nothing after
+// its last tool call and nothing was emitted, the last narration is the reply.
 func (s *replySegmenter) rest() string {
-	return strings.TrimSpace(s.buf.String())
+	text := strings.TrimSpace(s.buf.String())
+	if text == "" && !s.emitted {
+		return s.narration
+	}
+	return text
 }
 
 func (s *replySegmenter) send(text string) {

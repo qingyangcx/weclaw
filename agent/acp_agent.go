@@ -388,9 +388,9 @@ func (a *ACPAgent) ChatWithAttachments(ctx context.Context, conversationID strin
 	return a.ChatStream(ctx, conversationID, message, attachments, nil)
 }
 
-// ChatStream is ChatWithAttachments that also passes finished parts of the reply
-// to onSegment as they arrive: the text before each tool call, and whole
-// paragraphs of a long answer. It returns the text not passed to onSegment.
+// ChatStream is ChatWithAttachments that also passes whole paragraphs of a long
+// answer to onSegment as they arrive. It returns the text not passed to
+// onSegment. Text the agent writes before a tool call is left out of the reply.
 func (a *ACPAgent) ChatStream(ctx context.Context, conversationID string, message string, attachments []Attachment, onSegment SegmentFunc) (string, error) {
 	if !a.started {
 		if err := a.Start(ctx); err != nil {
