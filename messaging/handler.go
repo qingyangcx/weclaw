@@ -428,9 +428,11 @@ func (h *Handler) sendToDefaultAgent(ctx context.Context, client *ilink.Client, 
 	var reply string
 	if ag != nil {
 		var err error
-		reply, err = h.chatWithAgent(ctx, ag, client.BotID(), msg.FromUserID, text, attachments)
+		reply, err = h.chatStreaming(ctx, client, msg, defaultName, ag, text, attachments)
 		if err != nil {
 			reply = fmt.Sprintf("Error: %v", err)
+		} else if reply == "" {
+			return // the whole reply was already sent in parts
 		}
 	} else {
 		log.Printf("[handler] agent not ready, using echo mode for %s", msg.FromUserID)
@@ -450,9 +452,11 @@ func (h *Handler) sendToNamedAgent(ctx context.Context, client *ilink.Client, ms
 		return
 	}
 
-	reply, err := h.chatWithAgent(ctx, ag, client.BotID(), msg.FromUserID, message, attachments)
+	reply, err := h.chatStreaming(ctx, client, msg, name, ag, message, attachments)
 	if err != nil {
 		reply = fmt.Sprintf("Error: %v", err)
+	} else if reply == "" {
+		return // the whole reply was already sent in parts
 	}
 	h.sendReplyWithMedia(ctx, client, msg, name, reply, clientID)
 }
@@ -474,7 +478,7 @@ func (h *Handler) broadcastToAgents(ctx context.Context, client *ilink.Client, m
 				ch <- result{name: n, reply: fmt.Sprintf("Error: %v", err)}
 				return
 			}
-			reply, err := h.chatWithAgent(ctx, ag, client.BotID(), msg.FromUserID, message, attachments)
+			reply, err := h.chatWithAgent(ctx, ag, client.BotID(), msg.FromUserID, message, attachments, nil)
 			if err != nil {
 				ch <- result{name: n, reply: fmt.Sprintf("Error: %v", err)}
 				return
@@ -558,16 +562,45 @@ func (h *Handler) allowedAttachmentRoots(agentName string) []string {
 	return roots
 }
 
+// chatStreaming chats with an agent and sends each finished part of the reply to
+// the user as soon as the agent hands it over, keeping the typing indicator up
+// in between. It returns the part of the reply that still has to be sent, which
+// is empty when everything already went out.
+func (h *Handler) chatStreaming(ctx context.Context, client *ilink.Client, msg ilink.WeixinMessage, agentName string, ag agent.Agent, message string, attachments []agent.Attachment) (string, error) {
+	segments := make(chan string, 256)
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		for segment := range segments {
+			h.sendReplyWithMedia(ctx, client, msg, agentName, segment, NewClientID())
+			if err := SendTypingState(ctx, client, msg.FromUserID, msg.ContextToken); err != nil {
+				log.Printf("[handler] failed to send typing state: %v", err)
+			}
+		}
+	}()
+
+	reply, err := h.chatWithAgent(ctx, ag, client.BotID(), msg.FromUserID, message, attachments, func(segment string) {
+		segments <- segment
+	})
+	close(segments)
+	<-sent // keep the parts in order ahead of the final reply
+	return reply, err
+}
+
 // chatWithAgent sends a message (plus optional attachments) to an agent and returns the reply, with logging.
 // Agents without native attachment support receive the attachment paths in the message text.
-func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, account, userID, message string, attachments []agent.Attachment) (string, error) {
+// With onSegment set, agents that can stream pass finished parts of the reply to it
+// and only the remainder is returned.
+func (h *Handler) chatWithAgent(ctx context.Context, ag agent.Agent, account, userID, message string, attachments []agent.Attachment, onSegment agent.SegmentFunc) (string, error) {
 	info := ag.Info()
 	log.Printf("[handler] dispatching to agent (%s) for %s (attachments=%d)", info, userID, len(attachments))
 
 	start := time.Now()
 	var reply string
 	var err error
-	if aa, ok := ag.(agent.AttachmentChatAgent); ok && len(attachments) > 0 {
+	if sa, ok := ag.(agent.StreamingChatAgent); ok && onSegment != nil {
+		reply, err = sa.ChatStream(ctx, userID, message, attachments, onSegment)
+	} else if aa, ok := ag.(agent.AttachmentChatAgent); ok && len(attachments) > 0 {
 		reply, err = aa.ChatWithAttachments(ctx, userID, message, attachments)
 	} else {
 		reply, err = ag.Chat(ctx, userID, agent.MessageWithAttachmentPaths(message, attachments))

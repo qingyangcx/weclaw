@@ -385,6 +385,13 @@ func (a *ACPAgent) Chat(ctx context.Context, conversationID string, message stri
 // ACP image content blocks when the agent supports them; otherwise their paths
 // are appended to the text.
 func (a *ACPAgent) ChatWithAttachments(ctx context.Context, conversationID string, message string, attachments []Attachment) (string, error) {
+	return a.ChatStream(ctx, conversationID, message, attachments, nil)
+}
+
+// ChatStream is ChatWithAttachments that also passes finished parts of the reply
+// to onSegment as they arrive: the text before each tool call, and whole
+// paragraphs of a long answer. It returns the text not passed to onSegment.
+func (a *ACPAgent) ChatStream(ctx context.Context, conversationID string, message string, attachments []Attachment, onSegment SegmentFunc) (string, error) {
 	if !a.started {
 		if err := a.Start(ctx); err != nil {
 			return "", err
@@ -443,31 +450,29 @@ func (a *ACPAgent) ChatWithAttachments(ctx context.Context, conversationID strin
 		promptDone <- promptDoneMsg{result: result, err: err}
 	}()
 
-	// Collect text chunks from notifications
-	var textParts []string
+	// Collect text chunks from notifications, handing over finished parts early
+	seg := &replySegmenter{emit: onSegment}
+	collect := func(update *sessionUpdate) {
+		switch update.SessionUpdate {
+		case "agent_message_chunk":
+			seg.add(extractChunkText(update))
+		case "tool_call":
+			seg.boundary()
+		}
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
 		case update := <-notifyCh:
-			if update.SessionUpdate == "agent_message_chunk" {
-				text := extractChunkText(update)
-				if text != "" {
-					textParts = append(textParts, text)
-				}
-			}
+			collect(update)
 		case done := <-promptDone:
 			// Drain remaining notifications
 			for {
 				select {
 				case update := <-notifyCh:
-					if update.SessionUpdate == "agent_message_chunk" {
-						text := extractChunkText(update)
-						if text != "" {
-							textParts = append(textParts, text)
-						}
-					}
+					collect(update)
 				default:
 					goto drained
 				}
@@ -476,13 +481,13 @@ func (a *ACPAgent) ChatWithAttachments(ctx context.Context, conversationID strin
 			if done.err != nil {
 				return "", fmt.Errorf("prompt error: %w", done.err)
 			}
-			result := strings.TrimSpace(strings.Join(textParts, ""))
-			if result == "" {
+			result := seg.rest()
+			if result == "" && !seg.emitted {
 				// Try extracting from prompt result (some agents return content here)
 				result = extractPromptResultText(done.result)
-			}
-			if result == "" {
-				return "", fmt.Errorf("agent returned empty response")
+				if result == "" {
+					return "", fmt.Errorf("agent returned empty response")
+				}
 			}
 			return result, nil
 		}
